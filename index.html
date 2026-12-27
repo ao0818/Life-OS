@@ -3282,11 +3282,10 @@
       let state = loadState();
 
       function saveState(options = {}) {
+        const skipSync = Boolean(options && options.skipCloudSync);
+        if (skipSync) gistSyncRuntime.suppressHookDepth += 1;
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-          if (!options || !options.skipCloudSync) {
-            scheduleGistPush();
-          }
           return true;
         } catch (e) {
           console.error('Failed to save state:', e);
@@ -3297,52 +3296,92 @@
             showToast('LocalStorageへの保存に失敗しました');
           }
           return false;
+        } finally {
+          if (skipSync) gistSyncRuntime.suppressHookDepth = Math.max(0, gistSyncRuntime.suppressHookDepth - 1);
         }
       }
 
       /* =========================================================
-         GitHub Gist Cloud Sync Engine (Device-Local Credentials)
+         GitHub Gist Cloud Sync Engine (Blacklist Full-Key Scan + localStorage Hook)
       ========================================================= */
       const GIST_SYNC_CONFIG_KEY = 'life_os_gist_sync_config';
       const DEFAULT_GIST_FILENAME = 'life-os-data.json';
       const GIST_PULL_COOLDOWN_MS = 5000;
       const GIST_PUSH_DEBOUNCE_MS = 1500;
 
+      // Blacklist of device-local LocalStorage keys excluded from Gist sync (never pushed, never overwritten/deleted on pull)
+      const SYNC_EXCLUDED_EXACT_KEYS = new Set([
+        GIST_SYNC_CONFIG_KEY,
+        'life_os_last_sync',
+        'life_os_gemini_api_key',
+        'life_os_gemini_model',
+        'life_os_backgrounds'
+      ]);
+      const SYNC_EXCLUDED_KEY_PATTERN = /(gist|github[_-]?token|sync[_-]?config|last[_-]?sync|gemini[_-]?(api)?key|gemini[_-]?model|api[_-]?key|wallpaper|background|bg[_-]?image)/i;
+
+      function isExcludedLocalStorageKey(key) {
+        const k = String(key || '').trim();
+        if (!k) return true;
+        if (SYNC_EXCLUDED_EXACT_KEYS.has(k)) return true;
+        return SYNC_EXCLUDED_KEY_PATTERN.test(k);
+      }
+
+      // Strip only blacklisted sensitive/heavy fields inside main state object (all other keys sync automatically)
+      function stripBlacklistedFieldsFromStateObject(obj) {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+        const clone = JSON.parse(JSON.stringify(obj));
+        delete clone.backgrounds;
+        if (clone.settings && typeof clone.settings === 'object') {
+          delete clone.settings.geminiApiKey;
+          delete clone.settings.geminiModel;
+        }
+        return clone;
+      }
+
       function loadGistSyncConfig() {
         try {
           const raw = localStorage.getItem(GIST_SYNC_CONFIG_KEY);
           if (!raw) {
-            return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false };
+            return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false, lastSyncedAt: '' };
           }
           const parsed = JSON.parse(raw);
           return {
             gistId: String(parsed.gistId || '').trim(),
             githubToken: String(parsed.githubToken || '').trim(),
             filename: String(parsed.filename || DEFAULT_GIST_FILENAME).trim() || DEFAULT_GIST_FILENAME,
-            autoSync: Boolean(parsed.autoSync)
+            autoSync: Boolean(parsed.autoSync),
+            lastSyncedAt: String(parsed.lastSyncedAt || '')
           };
         } catch (e) {
           console.error('Failed to load Gist config:', e);
-          return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false };
+          return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false, lastSyncedAt: '' };
         }
       }
 
       let gistSyncConfig = loadGistSyncConfig();
       let gistSyncRuntime = {
         status: 'idle', // 'idle' | 'pulling' | 'pushing' | 'synced' | 'error'
-        lastSyncedAt: '',
+        lastSyncedAt: gistSyncConfig.lastSyncedAt || '',
         lastError: '',
         lastPullAttemptMs: 0,
         pushTimer: null,
         inFlight: false,
-        pendingPushAfterInFlight: false
+        pendingPushAfterInFlight: false,
+        suppressHookDepth: 0,
+        lastSyncedSnapshotStr: ''
       };
 
       function saveGistSyncConfig() {
+        gistSyncRuntime.suppressHookDepth += 1;
         try {
-          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify(gistSyncConfig));
+          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify({
+            ...gistSyncConfig,
+            lastSyncedAt: gistSyncRuntime.lastSyncedAt || gistSyncConfig.lastSyncedAt || ''
+          }));
         } catch (e) {
           console.error('Failed to save Gist config:', e);
+        } finally {
+          gistSyncRuntime.suppressHookDepth = Math.max(0, gistSyncRuntime.suppressHookDepth - 1);
         }
         updateSyncStatusIndicator();
       }
@@ -3385,81 +3424,157 @@
         }
       }
 
-      function buildSyncPayload(stateObj = state) {
-        // Clone state and explicitly strip device-local sensitive & heavy fields:
-        // - backgrounds (Base64 wallpapers)
-        // - settings.geminiApiKey & settings.geminiModel (keep local per device)
-        const clone = JSON.parse(JSON.stringify(stateObj || {}));
-        delete clone.backgrounds;
-        if (clone.settings && typeof clone.settings === 'object') {
-          delete clone.settings.geminiApiKey;
-          delete clone.settings.geminiModel;
+      // Blacklist-based full LocalStorage scan: syncs EVERY key except excluded keys/fields
+      function buildSyncStorageMap() {
+        const storageMap = {};
+        const allKeys = Object.keys(localStorage).sort();
+        for (const key of allKeys) {
+          if (isExcludedLocalStorageKey(key)) continue;
+          const rawVal = localStorage.getItem(key);
+          if (rawVal === null || rawVal === undefined) continue;
+
+          if (key === STORAGE_KEY) {
+            try {
+              const parsed = JSON.parse(rawVal);
+              storageMap[key] = stripBlacklistedFieldsFromStateObject(parsed);
+            } catch (_) {
+              storageMap[key] = stripBlacklistedFieldsFromStateObject(state);
+            }
+          } else {
+            // Preserve JSON structure if parseable, otherwise store raw string
+            try {
+              const parsedVal = JSON.parse(rawVal);
+              storageMap[key] = { __type: 'json', data: parsedVal };
+            } catch (_) {
+              storageMap[key] = { __type: 'string', data: rawVal };
+            }
+          }
         }
-        clone._syncedAt = new Date().toISOString();
-        clone._schemaVersion = 'life_os_v5';
-        return clone;
+        // Ensure main state key is always included even before first localStorage write
+        if (!Object.prototype.hasOwnProperty.call(storageMap, STORAGE_KEY)) {
+          storageMap[STORAGE_KEY] = stripBlacklistedFieldsFromStateObject(state);
+        }
+        return storageMap;
       }
 
-      function mergeSyncedStateIntoLocal(remoteData) {
-        if (!remoteData || typeof remoteData !== 'object' || Array.isArray(remoteData)) return false;
-        const meaningfulKeys = Object.keys(remoteData).filter(k => !k.startsWith('_'));
-        if (!meaningfulKeys.length) return false; // Protect local data when remote JSON is empty {}
+      function buildSyncPayload() {
+        return {
+          _format: 'life_os_full_storage_v2',
+          _syncedAt: new Date().toISOString(),
+          storage: buildSyncStorageMap()
+        };
+      }
 
+      function getComparableSyncSnapshotStr() {
+        try {
+          return JSON.stringify(buildSyncStorageMap());
+        } catch (_) {
+          return '';
+        }
+      }
+
+      function mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj) {
+        if (!remoteStateObj || typeof remoteStateObj !== 'object' || Array.isArray(remoteStateObj)) return null;
         const def = createDefaultState();
-        // Always preserve device-local backgrounds and Gemini API key / model
         const localBackgrounds = ensureBackgroundsState();
         const localApiKey = (state.settings && state.settings.geminiApiKey) || '';
         const localModel = (state.settings && state.settings.geminiModel) || DEFAULT_GEMINI_MODEL;
         const currentViewPage = state.currentPage;
 
+        // Spread ALL remote keys without whitelisting, then safely protect device-local blacklisted fields
+        const sanitizedRemote = stripBlacklistedFieldsFromStateObject(remoteStateObj);
         const merged = {
           ...def,
-          ...remoteData,
-          enabledModules: { ...def.enabledModules, ...(remoteData.enabledModules || {}) },
-          criteria: { ...def.criteria, ...(remoteData.criteria || {}) },
-          panelClosed: { ...def.panelClosed, ...(remoteData.panelClosed || {}) },
-          profile: { ...def.profile, ...(remoteData.profile || {}) },
-          widgets: { ...def.widgets, ...(remoteData.widgets || {}) },
+          ...sanitizedRemote,
+          enabledModules: { ...def.enabledModules, ...(sanitizedRemote.enabledModules || {}) },
+          criteria: { ...def.criteria, ...(sanitizedRemote.criteria || {}) },
+          panelClosed: { ...def.panelClosed, ...(sanitizedRemote.panelClosed || {}) },
+          profile: { ...def.profile, ...(sanitizedRemote.profile || {}) },
+          widgets: { ...def.widgets, ...(sanitizedRemote.widgets || {}) },
           settings: {
             ...def.settings,
-            ...(remoteData.settings || {}),
+            ...(sanitizedRemote.settings || {}),
             geminiApiKey: localApiKey,
             geminiModel: localModel
           },
           backgrounds: localBackgrounds,
-          bodyGoals: { ...def.bodyGoals, ...(remoteData.bodyGoals || {}) },
-          conditionCalibration: { ...def.conditionCalibration, ...(remoteData.conditionCalibration || {}) },
-          dailyLogs: Array.isArray(remoteData.dailyLogs) ? remoteData.dailyLogs : [],
-          journalLogs: Array.isArray(remoteData.journalLogs) ? remoteData.journalLogs : [],
-          journalAnalysis: { ...def.journalAnalysis, ...(remoteData.journalAnalysis || {}) },
-          aiChats: { ...(remoteData.aiChats || {}) },
-          aiChatCollapsed: { ...(remoteData.aiChatCollapsed || {}) },
-          recheckHistory: { ...(remoteData.recheckHistory || {}) },
-          goalPages: Array.isArray(remoteData.goalPages) ? remoteData.goalPages : [],
-          weeklyReviews: Array.isArray(remoteData.weeklyReviews) ? remoteData.weeklyReviews : [],
+          bodyGoals: { ...def.bodyGoals, ...(sanitizedRemote.bodyGoals || {}) },
+          conditionCalibration: { ...def.conditionCalibration, ...(sanitizedRemote.conditionCalibration || {}) },
+          journalAnalysis: { ...def.journalAnalysis, ...(sanitizedRemote.journalAnalysis || {}) },
           body: {
             ...def.body,
-            ...(remoteData.body || {}),
-            partExercises: Array.isArray(remoteData.body && remoteData.body.partExercises) ? remoteData.body.partExercises : []
+            ...(sanitizedRemote.body || {}),
+            partExercises: Array.isArray(sanitizedRemote.body && sanitizedRemote.body.partExercises) ? sanitizedRemote.body.partExercises : []
           },
-          running: { ...def.running, ...(remoteData.running || {}) }
+          running: { ...def.running, ...(sanitizedRemote.running || {}) }
         };
         delete merged._syncedAt;
         delete merged._schemaVersion;
 
-        // Keep user's current active page if it still exists
+        const goalPages = Array.isArray(merged.goalPages) ? merged.goalPages : [];
+        const customTrees = Array.isArray(merged.customTrees) ? merged.customTrees : [];
         const canKeepPage = currentViewPage && (
-          !currentViewPage.startsWith('goal:') || merged.goalPages.some(p => p.id === currentViewPage.slice(5))
+          !currentViewPage.startsWith('goal:') || goalPages.some(p => p.id === currentViewPage.slice(5))
         ) && (
-          !currentViewPage.startsWith('custom:') || (merged.customTrees || []).some(t => t.id === currentViewPage.slice(7))
+          !currentViewPage.startsWith('custom:') || customTrees.some(t => t.id === currentViewPage.slice(7))
         );
         if (canKeepPage) merged.currentPage = currentViewPage;
         if (!merged.selectedLogDate) merged.selectedLogDate = getTodayStr();
         if (!merged.enabledModules.work && merged.currentPage === 'work') merged.currentPage = 'summary';
+        return merged;
+      }
 
-        state = merged;
-        saveState({ skipCloudSync: true });
-        return true;
+      function applySyncedPayloadToLocalStorage(remoteData) {
+        if (!remoteData || typeof remoteData !== 'object' || Array.isArray(remoteData)) return false;
+
+        // Detect v2 full-storage format vs legacy v1 direct-state format
+        const isV2 = remoteData._format === 'life_os_full_storage_v2' && remoteData.storage && typeof remoteData.storage === 'object' && !Array.isArray(remoteData.storage);
+        const entries = isV2
+          ? Object.entries(remoteData.storage)
+          : [[STORAGE_KEY, remoteData]];
+
+        const meaningfulEntries = entries.filter(([k, v]) => {
+          if (isExcludedLocalStorageKey(k)) return false;
+          if (v === null || v === undefined) return false;
+          if (typeof v === 'object' && !Array.isArray(v)) {
+            return Object.keys(v).filter(pk => !pk.startsWith('_')).length > 0;
+          }
+          return true;
+        });
+        if (!meaningfulEntries.length) return false; // Never wipe local data when Gist is empty {}
+
+        gistSyncRuntime.suppressHookDepth += 1;
+        let appliedAny = false;
+        try {
+          for (const [key, val] of meaningfulEntries) {
+            if (isExcludedLocalStorageKey(key)) continue;
+
+            if (key === STORAGE_KEY) {
+              const remoteStateObj = (val && val.__type === 'json' && val.data) ? val.data : val;
+              const mergedMain = mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj);
+              if (mergedMain) {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedMain));
+                appliedAny = true;
+              }
+            } else if (val && typeof val === 'object' && val.__type === 'string') {
+              localStorage.setItem(key, String(val.data ?? ''));
+              appliedAny = true;
+            } else if (val && typeof val === 'object' && val.__type === 'json') {
+              localStorage.setItem(key, JSON.stringify(val.data));
+              appliedAny = true;
+            } else {
+              localStorage.setItem(key, typeof val === 'string' ? val : JSON.stringify(val));
+              appliedAny = true;
+            }
+          }
+          if (appliedAny) {
+            state = loadState();
+            gistSyncRuntime.lastSyncedSnapshotStr = getComparableSyncSnapshotStr();
+          }
+        } finally {
+          gistSyncRuntime.suppressHookDepth = Math.max(0, gistSyncRuntime.suppressHookDepth - 1);
+        }
+        return appliedAny;
       }
 
       async function pullFromGist(options = {}) {
@@ -3501,7 +3616,7 @@
           if (!fileObj) {
             gistSyncRuntime.status = 'synced';
             gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-            updateSyncStatusIndicator();
+            saveGistSyncConfig();
             if (manual) showToast(`Gist内に「${filename}」がまだないためローカルデータを維持しました`);
             return false;
           }
@@ -3515,21 +3630,25 @@
           if (!rawContent || rawContent === '{}') {
             gistSyncRuntime.status = 'synced';
             gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-            updateSyncStatusIndicator();
+            saveGistSyncConfig();
             if (manual) showToast('Gist側が空（{}）のためローカルデータをそのまま維持しました');
             return false;
           }
 
           const parsed = JSON.parse(rawContent);
-          const applied = mergeSyncedStateIntoLocal(parsed);
+          const applied = applySyncedPayloadToLocalStorage(parsed);
           gistSyncRuntime.status = 'synced';
           gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-          updateSyncStatusIndicator();
+          saveGistSyncConfig();
 
           if (applied) {
+            // Re-render all visible sections (weights, goals, logs, HP, dashboard, drawer)
             renderApp();
-            if (recheckState && recheckState.open) renderRecheckDrawer();
-            if (manual) showToast('☁ GitHub Gistから最新データを取得・反映しました');
+            applyPageBackground(state.currentPage);
+            if (typeof recheckState !== 'undefined' && recheckState && recheckState.open) {
+              renderRecheckDrawer();
+            }
+            if (manual) showToast('☁ GitHub Gistから最新データを取得・全画面に反映しました');
           } else if (manual) {
             showToast('Gist側に有効データがないためローカルを維持しました');
           }
@@ -3567,6 +3686,11 @@
           gistSyncRuntime.pushTimer = null;
         }
 
+        const currentSnap = getComparableSyncSnapshotStr();
+        if (!manual && currentSnap && currentSnap === gistSyncRuntime.lastSyncedSnapshotStr) {
+          return false; // No change in non-excluded data (e.g., only background/API key changed)
+        }
+
         gistSyncRuntime.inFlight = true;
         gistSyncRuntime.status = 'pushing';
         gistSyncRuntime.lastError = '';
@@ -3574,7 +3698,7 @@
 
         try {
           const filename = gistSyncConfig.filename || DEFAULT_GIST_FILENAME;
-          const payload = buildSyncPayload(state);
+          const payload = buildSyncPayload();
           const url = `https://api.github.com/gists/${encodeURIComponent(gistSyncConfig.gistId)}`;
           const res = await fetch(url, {
             method: 'PATCH',
@@ -3597,8 +3721,9 @@
           gistSyncRuntime.status = 'synced';
           gistSyncRuntime.lastSyncedAt = new Date().toISOString();
           gistSyncRuntime.lastPullAttemptMs = Date.now();
-          updateSyncStatusIndicator();
-          if (manual) showToast('☁ GitHub Gistへデータを保存しました');
+          gistSyncRuntime.lastSyncedSnapshotStr = currentSnap;
+          saveGistSyncConfig();
+          if (manual) showToast('☁ 全データ（除外項目除く）をGitHub Gistへ保存しました');
           return true;
         } catch (err) {
           console.error('Gist push error:', err);
@@ -3624,6 +3749,33 @@
           pushToGist({ manual: false });
         }, GIST_PUSH_DEBOUNCE_MS);
       }
+
+      // Hook localStorage.setItem / removeItem so ANY write to non-excluded keys triggers debounced Gist sync
+      (function installLocalStorageAutoSyncHook() {
+        if (window.__lifeOsStorageSyncHooked) return;
+        window.__lifeOsStorageSyncHooked = true;
+        const origSetItem = Storage.prototype.setItem;
+        const origRemoveItem = Storage.prototype.removeItem;
+
+        Storage.prototype.setItem = function (key, value) {
+          const result = origSetItem.call(this, key, value);
+          if (this === window.localStorage && gistSyncRuntime.suppressHookDepth === 0 && !isExcludedLocalStorageKey(key)) {
+            scheduleGistPush();
+          }
+          return result;
+        };
+
+        Storage.prototype.removeItem = function (key) {
+          const result = origRemoveItem.call(this, key);
+          if (this === window.localStorage && gistSyncRuntime.suppressHookDepth === 0 && !isExcludedLocalStorageKey(key)) {
+            scheduleGistPush();
+          }
+          return result;
+        };
+      })();
+
+      // Initialize baseline snapshot so unchanged excluded-field writes won't trigger unnecessary pushes
+      gistSyncRuntime.lastSyncedSnapshotStr = getComparableSyncSnapshotStr();
 
       /* =========================================================
          Wallpaper / Background Manager (Global + Per-Page Override)
