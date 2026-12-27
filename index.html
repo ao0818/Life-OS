@@ -2821,6 +2821,7 @@
          Utilities & Domain Definitions
       ========================================================= */
       const STORAGE_KEY = 'life_os_v5_state';
+      const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
       const TRAINING_LOAD_META = [
         { val: 0, label: '休養', short: '休養' },
@@ -3315,9 +3316,16 @@
         'life_os_last_sync',
         'life_os_gemini_api_key',
         'life_os_gemini_model',
-        'life_os_backgrounds'
+        'life_os_backgrounds',
+        'geminiApiKey',
+        'geminiModel',
+        'githubToken',
+        'gistId',
+        'gistFilename',
+        'autoSync',
+        'lastSyncedAt'
       ]);
-      const SYNC_EXCLUDED_KEY_PATTERN = /(gist|github[_-]?token|sync[_-]?config|last[_-]?sync|gemini[_-]?(api)?key|gemini[_-]?model|api[_-]?key|wallpaper|background|bg[_-]?image)/i;
+      const SYNC_EXCLUDED_KEY_PATTERN = /(gist|github[_-]?token|sync[_-]?config|last[_-]?sync|auto[_-]?sync|gemini[_-]?(api)?key|gemini[_-]?model|api[_-]?key|wallpaper|background|bg[_-]?image)/i;
 
       function isExcludedLocalStorageKey(key) {
         const k = String(key || '').trim();
@@ -3326,14 +3334,51 @@
         return SYNC_EXCLUDED_KEY_PATTERN.test(k);
       }
 
-      // Strip only blacklisted sensitive/heavy fields inside main state object (all other keys sync automatically)
+      // Read device-local protected settings directly from raw LocalStorage (with memory fallback)
+      function readDeviceLocalProtectedSnapshot() {
+        let rawState = null;
+        try {
+          const sRaw = localStorage.getItem(STORAGE_KEY);
+          if (sRaw) rawState = JSON.parse(sRaw);
+        } catch (_) {
+          rawState = null;
+        }
+
+        const rawSettings = (rawState && rawState.settings && typeof rawState.settings === 'object') ? rawState.settings : {};
+        const memSettings = (state && state.settings && typeof state.settings === 'object') ? state.settings : {};
+        const geminiApiKey = String(rawSettings.geminiApiKey || memSettings.geminiApiKey || '').trim();
+        const geminiModel = String(rawSettings.geminiModel || memSettings.geminiModel || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+
+        const rawBg = (rawState && rawState.backgrounds && typeof rawState.backgrounds === 'object') ? rawState.backgrounds : null;
+        const memBg = (state && state.backgrounds && typeof state.backgrounds === 'object') ? state.backgrounds : null;
+        const hasRawBg = Boolean(rawBg && (rawBg.defaultImage || (rawBg.pages && Object.keys(rawBg.pages).length > 0)));
+        const backgrounds = JSON.parse(JSON.stringify(
+          hasRawBg ? rawBg : (memBg || rawBg || { defaultImage: '', opacity: 30, blur: 8, pages: {} })
+        ));
+        if (!backgrounds.pages || typeof backgrounds.pages !== 'object') backgrounds.pages = {};
+
+        return { geminiApiKey, geminiModel, backgrounds };
+      }
+
+      // Strip ALL blacklisted sensitive/heavy fields inside main state object before pushing or merging
       function stripBlacklistedFieldsFromStateObject(obj) {
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
         const clone = JSON.parse(JSON.stringify(obj));
         delete clone.backgrounds;
+        delete clone.gistId;
+        delete clone.githubToken;
+        delete clone.gistFilename;
+        delete clone.autoSync;
+        delete clone.lastSyncedAt;
+        delete clone.gistSyncConfig;
         if (clone.settings && typeof clone.settings === 'object') {
           delete clone.settings.geminiApiKey;
           delete clone.settings.geminiModel;
+          delete clone.settings.gistId;
+          delete clone.settings.githubToken;
+          delete clone.settings.gistFilename;
+          delete clone.settings.autoSync;
+          delete clone.settings.lastSyncedAt;
         }
         return clone;
       }
@@ -3374,16 +3419,58 @@
       function saveGistSyncConfig() {
         gistSyncRuntime.suppressHookDepth += 1;
         try {
-          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify({
-            ...gistSyncConfig,
-            lastSyncedAt: gistSyncRuntime.lastSyncedAt || gistSyncConfig.lastSyncedAt || ''
-          }));
+          // Always preserve existing stored credentials if in-memory value is unexpectedly empty
+          const stored = loadGistSyncConfig();
+          const toSave = {
+            gistId: gistSyncConfig.gistId !== undefined ? String(gistSyncConfig.gistId).trim() : stored.gistId,
+            githubToken: gistSyncConfig.githubToken !== undefined ? String(gistSyncConfig.githubToken).trim() : stored.githubToken,
+            filename: String(gistSyncConfig.filename || stored.filename || DEFAULT_GIST_FILENAME).trim() || DEFAULT_GIST_FILENAME,
+            autoSync: Boolean(gistSyncConfig.autoSync),
+            lastSyncedAt: gistSyncRuntime.lastSyncedAt || gistSyncConfig.lastSyncedAt || stored.lastSyncedAt || ''
+          };
+          gistSyncConfig = toSave;
+          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify(toSave));
         } catch (e) {
           console.error('Failed to save Gist config:', e);
         } finally {
           gistSyncRuntime.suppressHookDepth = Math.max(0, gistSyncRuntime.suppressHookDepth - 1);
         }
         updateSyncStatusIndicator();
+      }
+
+      function recordGistLastSyncedAt(isoStr) {
+        gistSyncRuntime.lastSyncedAt = isoStr;
+        gistSyncRuntime.suppressHookDepth += 1;
+        try {
+          const latestStored = loadGistSyncConfig();
+          const updated = {
+            gistId: latestStored.gistId || gistSyncConfig.gistId || '',
+            githubToken: latestStored.githubToken || gistSyncConfig.githubToken || '',
+            filename: latestStored.filename || gistSyncConfig.filename || DEFAULT_GIST_FILENAME,
+            autoSync: typeof latestStored.autoSync === 'boolean' ? latestStored.autoSync : Boolean(gistSyncConfig.autoSync),
+            lastSyncedAt: isoStr
+          };
+          gistSyncConfig = updated;
+          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify(updated));
+        } catch (e) {
+          console.error('Failed to record lastSyncedAt:', e);
+        } finally {
+          gistSyncRuntime.suppressHookDepth = Math.max(0, gistSyncRuntime.suppressHookDepth - 1);
+        }
+        updateSyncStatusIndicator();
+      }
+
+      function syncGistFormDraftToConfigIfOpen() {
+        const gistForm = modalBox && modalBox.querySelector('form[data-form="save-gist-settings"]');
+        if (!gistForm) return;
+        const fd = new FormData(gistForm);
+        const gid = String(fd.get('gistId') || '').trim();
+        const tok = String(fd.get('githubToken') || '').trim();
+        const fn = String(fd.get('filename') || '').trim() || DEFAULT_GIST_FILENAME;
+        if (gid) gistSyncConfig.gistId = gid;
+        if (tok) gistSyncConfig.githubToken = tok;
+        gistSyncConfig.filename = fn;
+        saveGistSyncConfig();
       }
 
       function isGistConfigured() {
@@ -3473,15 +3560,13 @@
         }
       }
 
-      function mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj) {
+      function mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj, protectedLocal) {
         if (!remoteStateObj || typeof remoteStateObj !== 'object' || Array.isArray(remoteStateObj)) return null;
         const def = createDefaultState();
-        const localBackgrounds = ensureBackgroundsState();
-        const localApiKey = (state.settings && state.settings.geminiApiKey) || '';
-        const localModel = (state.settings && state.settings.geminiModel) || DEFAULT_GEMINI_MODEL;
+        const localProt = protectedLocal || readDeviceLocalProtectedSnapshot();
         const currentViewPage = state.currentPage;
 
-        // Spread ALL remote keys without whitelisting, then safely protect device-local blacklisted fields
+        // Spread ALL remote keys without whitelisting, then strictly restore device-local protected settings
         const sanitizedRemote = stripBlacklistedFieldsFromStateObject(remoteStateObj);
         const merged = {
           ...def,
@@ -3494,10 +3579,10 @@
           settings: {
             ...def.settings,
             ...(sanitizedRemote.settings || {}),
-            geminiApiKey: localApiKey,
-            geminiModel: localModel
+            geminiApiKey: localProt.geminiApiKey,
+            geminiModel: localProt.geminiModel
           },
-          backgrounds: localBackgrounds,
+          backgrounds: localProt.backgrounds,
           bodyGoals: { ...def.bodyGoals, ...(sanitizedRemote.bodyGoals || {}) },
           conditionCalibration: { ...def.conditionCalibration, ...(sanitizedRemote.conditionCalibration || {}) },
           journalAnalysis: { ...def.journalAnalysis, ...(sanitizedRemote.journalAnalysis || {}) },
@@ -3543,15 +3628,20 @@
         });
         if (!meaningfulEntries.length) return false; // Never wipe local data when Gist is empty {}
 
+        // Snapshot all device-local protected settings directly from LocalStorage BEFORE writing anything
+        const protectedLocal = readDeviceLocalProtectedSnapshot();
+        const protectedGistRaw = localStorage.getItem(GIST_SYNC_CONFIG_KEY);
+
         gistSyncRuntime.suppressHookDepth += 1;
         let appliedAny = false;
         try {
+          // NEVER call localStorage.clear() — update ONLY non-excluded keys
           for (const [key, val] of meaningfulEntries) {
             if (isExcludedLocalStorageKey(key)) continue;
 
             if (key === STORAGE_KEY) {
               const remoteStateObj = (val && val.__type === 'json' && val.data) ? val.data : val;
-              const mergedMain = mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj);
+              const mergedMain = mergeRemoteMainStatePreservingLocalSecrets(remoteStateObj, protectedLocal);
               if (mergedMain) {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedMain));
                 appliedAny = true;
@@ -3567,8 +3657,22 @@
               appliedAny = true;
             }
           }
+
+          // Guarantee excluded Gist config key remains completely untouched
+          if (protectedGistRaw !== null && localStorage.getItem(GIST_SYNC_CONFIG_KEY) !== protectedGistRaw) {
+            localStorage.setItem(GIST_SYNC_CONFIG_KEY, protectedGistRaw);
+          }
+
           if (appliedAny) {
             state = loadState();
+            // Double-guard in memory as well
+            if (protectedLocal.geminiApiKey && !state.settings.geminiApiKey) {
+              state.settings.geminiApiKey = protectedLocal.geminiApiKey;
+            }
+            if (protectedLocal.geminiModel) {
+              state.settings.geminiModel = protectedLocal.geminiModel;
+            }
+            state.backgrounds = protectedLocal.backgrounds;
             gistSyncRuntime.lastSyncedSnapshotStr = getComparableSyncSnapshotStr();
           }
         } finally {
@@ -3615,8 +3719,7 @@
 
           if (!fileObj) {
             gistSyncRuntime.status = 'synced';
-            gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-            saveGistSyncConfig();
+            recordGistLastSyncedAt(new Date().toISOString());
             if (manual) showToast(`Gist内に「${filename}」がまだないためローカルデータを維持しました`);
             return false;
           }
@@ -3629,8 +3732,7 @@
 
           if (!rawContent || rawContent === '{}') {
             gistSyncRuntime.status = 'synced';
-            gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-            saveGistSyncConfig();
+            recordGistLastSyncedAt(new Date().toISOString());
             if (manual) showToast('Gist側が空（{}）のためローカルデータをそのまま維持しました');
             return false;
           }
@@ -3638,8 +3740,7 @@
           const parsed = JSON.parse(rawContent);
           const applied = applySyncedPayloadToLocalStorage(parsed);
           gistSyncRuntime.status = 'synced';
-          gistSyncRuntime.lastSyncedAt = new Date().toISOString();
-          saveGistSyncConfig();
+          recordGistLastSyncedAt(new Date().toISOString());
 
           if (applied) {
             // Re-render all visible sections (weights, goals, logs, HP, dashboard, drawer)
@@ -3719,10 +3820,9 @@
             throw new Error(`HTTP ${res.status}`);
           }
           gistSyncRuntime.status = 'synced';
-          gistSyncRuntime.lastSyncedAt = new Date().toISOString();
           gistSyncRuntime.lastPullAttemptMs = Date.now();
           gistSyncRuntime.lastSyncedSnapshotStr = currentSnap;
-          saveGistSyncConfig();
+          recordGistLastSyncedAt(new Date().toISOString());
           if (manual) showToast('☁ 全データ（除外項目除く）をGitHub Gistへ保存しました');
           return true;
         } catch (err) {
@@ -3924,8 +4024,6 @@
           imgEl.style.backgroundImage = 'none';
         }
       }
-
-      const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
       function getGeminiModelName() {
         const raw = String((state.settings && state.settings.geminiModel) || '').trim();
@@ -12198,6 +12296,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           }
 
           case 'gist-pull-now': {
+            syncGistFormDraftToConfigIfOpen();
             pullFromGist({ manual: true }).then(() => {
               if (modalBackdrop.classList.contains('open')) openSettingsModal();
             });
@@ -12205,6 +12304,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           }
 
           case 'gist-push-now': {
+            syncGistFormDraftToConfigIfOpen();
             pushToGist({ manual: true }).then(() => {
               if (modalBackdrop.classList.contains('open')) openSettingsModal();
             });
@@ -13036,6 +13136,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
         }
 
         if (e.target.matches('[data-gist-auto-toggle]')) {
+          syncGistFormDraftToConfigIfOpen();
           gistSyncConfig.autoSync = e.target.checked;
           saveGistSyncConfig();
           showToast(gistSyncConfig.autoSync
@@ -13167,7 +13268,19 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
             try {
               const parsed = JSON.parse(reader.result);
               if (!parsed || typeof parsed !== 'object') throw new Error('Invalid');
-              state = { ...createDefaultState(), ...parsed };
+              const prot = readDeviceLocalProtectedSnapshot();
+              const sanitized = stripBlacklistedFieldsFromStateObject(parsed);
+              state = {
+                ...createDefaultState(),
+                ...sanitized,
+                settings: {
+                  ...createDefaultState().settings,
+                  ...(sanitized.settings || {}),
+                  geminiApiKey: prot.geminiApiKey,
+                  geminiModel: prot.geminiModel
+                },
+                backgrounds: prot.backgrounds
+              };
               saveState();
               closeModal();
               renderApp();
