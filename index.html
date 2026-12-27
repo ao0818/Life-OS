@@ -2718,6 +2718,50 @@
       flex-direction: column;
       gap: 8px;
     }
+
+    /* GitHub Gist Sync Status Pill (Compact Header Indicator) */
+    .sync-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(18, 25, 39, 0.85);
+      color: var(--text-sub);
+      white-space: nowrap;
+      transition: border-color 0.2s, background 0.2s, color 0.2s;
+    }
+
+    .sync-status-pill.hidden {
+      display: none;
+    }
+
+    .sync-status-pill.synced {
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.36);
+      color: #6ee7b7;
+    }
+
+    .sync-status-pill.syncing {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+      animation: syncPulse 1.1s ease-in-out infinite;
+    }
+
+    .sync-status-pill.error {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: #fca5a5;
+    }
+
+    @keyframes syncPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.55; }
+    }
   </style>
 </head>
 <body>
@@ -2738,6 +2782,7 @@
       </div>
     </div>
     <div class="header-right" style="display:flex;align-items:center;gap:6px">
+      <button id="syncStatusPill" class="sync-status-pill hidden" data-action="open-settings-from-modal" title="クラウド同期設定を開く" aria-label="同期ステータス"></button>
       <button id="openPageBgBtn" class="icon-btn header-bg-btn" data-action="open-page-bg-modal" title="このページの背景壁紙を設定" aria-label="このページの背景壁紙">🖼️</button>
       <button id="openSettingsBtn" class="icon-btn" title="設定・ウィジェットカスタム" aria-label="設定">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -3236,9 +3281,12 @@
 
       let state = loadState();
 
-      function saveState() {
+      function saveState(options = {}) {
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          if (!options || !options.skipCloudSync) {
+            scheduleGistPush();
+          }
           return true;
         } catch (e) {
           console.error('Failed to save state:', e);
@@ -3250,6 +3298,331 @@
           }
           return false;
         }
+      }
+
+      /* =========================================================
+         GitHub Gist Cloud Sync Engine (Device-Local Credentials)
+      ========================================================= */
+      const GIST_SYNC_CONFIG_KEY = 'life_os_gist_sync_config';
+      const DEFAULT_GIST_FILENAME = 'life-os-data.json';
+      const GIST_PULL_COOLDOWN_MS = 5000;
+      const GIST_PUSH_DEBOUNCE_MS = 1500;
+
+      function loadGistSyncConfig() {
+        try {
+          const raw = localStorage.getItem(GIST_SYNC_CONFIG_KEY);
+          if (!raw) {
+            return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false };
+          }
+          const parsed = JSON.parse(raw);
+          return {
+            gistId: String(parsed.gistId || '').trim(),
+            githubToken: String(parsed.githubToken || '').trim(),
+            filename: String(parsed.filename || DEFAULT_GIST_FILENAME).trim() || DEFAULT_GIST_FILENAME,
+            autoSync: Boolean(parsed.autoSync)
+          };
+        } catch (e) {
+          console.error('Failed to load Gist config:', e);
+          return { gistId: '', githubToken: '', filename: DEFAULT_GIST_FILENAME, autoSync: false };
+        }
+      }
+
+      let gistSyncConfig = loadGistSyncConfig();
+      let gistSyncRuntime = {
+        status: 'idle', // 'idle' | 'pulling' | 'pushing' | 'synced' | 'error'
+        lastSyncedAt: '',
+        lastError: '',
+        lastPullAttemptMs: 0,
+        pushTimer: null,
+        inFlight: false,
+        pendingPushAfterInFlight: false
+      };
+
+      function saveGistSyncConfig() {
+        try {
+          localStorage.setItem(GIST_SYNC_CONFIG_KEY, JSON.stringify(gistSyncConfig));
+        } catch (e) {
+          console.error('Failed to save Gist config:', e);
+        }
+        updateSyncStatusIndicator();
+      }
+
+      function isGistConfigured() {
+        return Boolean(gistSyncConfig && gistSyncConfig.gistId && gistSyncConfig.githubToken);
+      }
+
+      function updateSyncStatusIndicator() {
+        const pill = document.getElementById('syncStatusPill');
+        if (!pill) return;
+        if (!isGistConfigured()) {
+          pill.className = 'sync-status-pill hidden';
+          pill.textContent = '';
+          return;
+        }
+        const st = gistSyncRuntime.status;
+        if (st === 'pulling') {
+          pill.className = 'sync-status-pill syncing';
+          pill.textContent = '⬇ 取得中...';
+          pill.title = 'GitHub Gistから最新データを取得中';
+        } else if (st === 'pushing') {
+          pill.className = 'sync-status-pill syncing';
+          pill.textContent = '⬆ 保存中...';
+          pill.title = 'GitHub Gistへ自動保存中';
+        } else if (st === 'error') {
+          pill.className = 'sync-status-pill error';
+          pill.textContent = '⚠ 同期エラー';
+          pill.title = `同期エラー: ${gistSyncRuntime.lastError || '通信失敗'}（タップで設定確認）`;
+        } else if (!gistSyncConfig.autoSync) {
+          pill.className = 'sync-status-pill';
+          pill.textContent = '☁ 手動同期';
+          pill.title = '自動同期OFF（設定から手動取得・保存できます）';
+        } else {
+          pill.className = 'sync-status-pill synced';
+          pill.textContent = '☁ 同期済み';
+          pill.title = gistSyncRuntime.lastSyncedAt
+            ? `最終同期: ${formatDateTime(gistSyncRuntime.lastSyncedAt)}`
+            : 'GitHub Gist自動同期ON';
+        }
+      }
+
+      function buildSyncPayload(stateObj = state) {
+        // Clone state and explicitly strip device-local sensitive & heavy fields:
+        // - backgrounds (Base64 wallpapers)
+        // - settings.geminiApiKey & settings.geminiModel (keep local per device)
+        const clone = JSON.parse(JSON.stringify(stateObj || {}));
+        delete clone.backgrounds;
+        if (clone.settings && typeof clone.settings === 'object') {
+          delete clone.settings.geminiApiKey;
+          delete clone.settings.geminiModel;
+        }
+        clone._syncedAt = new Date().toISOString();
+        clone._schemaVersion = 'life_os_v5';
+        return clone;
+      }
+
+      function mergeSyncedStateIntoLocal(remoteData) {
+        if (!remoteData || typeof remoteData !== 'object' || Array.isArray(remoteData)) return false;
+        const meaningfulKeys = Object.keys(remoteData).filter(k => !k.startsWith('_'));
+        if (!meaningfulKeys.length) return false; // Protect local data when remote JSON is empty {}
+
+        const def = createDefaultState();
+        // Always preserve device-local backgrounds and Gemini API key / model
+        const localBackgrounds = ensureBackgroundsState();
+        const localApiKey = (state.settings && state.settings.geminiApiKey) || '';
+        const localModel = (state.settings && state.settings.geminiModel) || DEFAULT_GEMINI_MODEL;
+        const currentViewPage = state.currentPage;
+
+        const merged = {
+          ...def,
+          ...remoteData,
+          enabledModules: { ...def.enabledModules, ...(remoteData.enabledModules || {}) },
+          criteria: { ...def.criteria, ...(remoteData.criteria || {}) },
+          panelClosed: { ...def.panelClosed, ...(remoteData.panelClosed || {}) },
+          profile: { ...def.profile, ...(remoteData.profile || {}) },
+          widgets: { ...def.widgets, ...(remoteData.widgets || {}) },
+          settings: {
+            ...def.settings,
+            ...(remoteData.settings || {}),
+            geminiApiKey: localApiKey,
+            geminiModel: localModel
+          },
+          backgrounds: localBackgrounds,
+          bodyGoals: { ...def.bodyGoals, ...(remoteData.bodyGoals || {}) },
+          conditionCalibration: { ...def.conditionCalibration, ...(remoteData.conditionCalibration || {}) },
+          dailyLogs: Array.isArray(remoteData.dailyLogs) ? remoteData.dailyLogs : [],
+          journalLogs: Array.isArray(remoteData.journalLogs) ? remoteData.journalLogs : [],
+          journalAnalysis: { ...def.journalAnalysis, ...(remoteData.journalAnalysis || {}) },
+          aiChats: { ...(remoteData.aiChats || {}) },
+          aiChatCollapsed: { ...(remoteData.aiChatCollapsed || {}) },
+          recheckHistory: { ...(remoteData.recheckHistory || {}) },
+          goalPages: Array.isArray(remoteData.goalPages) ? remoteData.goalPages : [],
+          weeklyReviews: Array.isArray(remoteData.weeklyReviews) ? remoteData.weeklyReviews : [],
+          body: {
+            ...def.body,
+            ...(remoteData.body || {}),
+            partExercises: Array.isArray(remoteData.body && remoteData.body.partExercises) ? remoteData.body.partExercises : []
+          },
+          running: { ...def.running, ...(remoteData.running || {}) }
+        };
+        delete merged._syncedAt;
+        delete merged._schemaVersion;
+
+        // Keep user's current active page if it still exists
+        const canKeepPage = currentViewPage && (
+          !currentViewPage.startsWith('goal:') || merged.goalPages.some(p => p.id === currentViewPage.slice(5))
+        ) && (
+          !currentViewPage.startsWith('custom:') || (merged.customTrees || []).some(t => t.id === currentViewPage.slice(7))
+        );
+        if (canKeepPage) merged.currentPage = currentViewPage;
+        if (!merged.selectedLogDate) merged.selectedLogDate = getTodayStr();
+        if (!merged.enabledModules.work && merged.currentPage === 'work') merged.currentPage = 'summary';
+
+        state = merged;
+        saveState({ skipCloudSync: true });
+        return true;
+      }
+
+      async function pullFromGist(options = {}) {
+        const manual = Boolean(options.manual);
+        if (!isGistConfigured()) {
+          if (manual) showToast('Gist ID と GitHub Token を先に設定してください');
+          return false;
+        }
+        if (!manual && !gistSyncConfig.autoSync) return false;
+        if (gistSyncRuntime.inFlight) return false;
+
+        const now = Date.now();
+        if (!manual && (now - gistSyncRuntime.lastPullAttemptMs) < GIST_PULL_COOLDOWN_MS) {
+          return false;
+        }
+        gistSyncRuntime.lastPullAttemptMs = now;
+        gistSyncRuntime.inFlight = true;
+        gistSyncRuntime.status = 'pulling';
+        gistSyncRuntime.lastError = '';
+        updateSyncStatusIndicator();
+
+        try {
+          const url = `https://api.github.com/gists/${encodeURIComponent(gistSyncConfig.gistId)}`;
+          const res = await fetch(url, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${gistSyncConfig.githubToken}`,
+              Accept: 'application/vnd.github+json'
+            },
+            cache: 'no-store'
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const gistData = await res.json();
+          const filename = gistSyncConfig.filename || DEFAULT_GIST_FILENAME;
+          const fileObj = gistData && gistData.files && gistData.files[filename];
+
+          if (!fileObj) {
+            gistSyncRuntime.status = 'synced';
+            gistSyncRuntime.lastSyncedAt = new Date().toISOString();
+            updateSyncStatusIndicator();
+            if (manual) showToast(`Gist内に「${filename}」がまだないためローカルデータを維持しました`);
+            return false;
+          }
+
+          let rawContent = String(fileObj.content || '').trim();
+          if (fileObj.truncated && fileObj.raw_url) {
+            const rawRes = await fetch(fileObj.raw_url, { cache: 'no-store' });
+            if (rawRes.ok) rawContent = (await rawRes.text()).trim();
+          }
+
+          if (!rawContent || rawContent === '{}') {
+            gistSyncRuntime.status = 'synced';
+            gistSyncRuntime.lastSyncedAt = new Date().toISOString();
+            updateSyncStatusIndicator();
+            if (manual) showToast('Gist側が空（{}）のためローカルデータをそのまま維持しました');
+            return false;
+          }
+
+          const parsed = JSON.parse(rawContent);
+          const applied = mergeSyncedStateIntoLocal(parsed);
+          gistSyncRuntime.status = 'synced';
+          gistSyncRuntime.lastSyncedAt = new Date().toISOString();
+          updateSyncStatusIndicator();
+
+          if (applied) {
+            renderApp();
+            if (recheckState && recheckState.open) renderRecheckDrawer();
+            if (manual) showToast('☁ GitHub Gistから最新データを取得・反映しました');
+          } else if (manual) {
+            showToast('Gist側に有効データがないためローカルを維持しました');
+          }
+          return applied;
+        } catch (err) {
+          console.error('Gist pull error:', err);
+          gistSyncRuntime.status = 'error';
+          gistSyncRuntime.lastError = err.message || '取得失敗';
+          updateSyncStatusIndicator();
+          if (manual) showToast(`⚠ Gist取得エラー: ${gistSyncRuntime.lastError}`);
+          return false;
+        } finally {
+          gistSyncRuntime.inFlight = false;
+          if (gistSyncRuntime.pendingPushAfterInFlight) {
+            gistSyncRuntime.pendingPushAfterInFlight = false;
+            scheduleGistPush();
+          }
+        }
+      }
+
+      async function pushToGist(options = {}) {
+        const manual = Boolean(options.manual);
+        if (!isGistConfigured()) {
+          if (manual) showToast('Gist ID と GitHub Token を先に設定してください');
+          return false;
+        }
+        if (!manual && !gistSyncConfig.autoSync) return false;
+        if (gistSyncRuntime.inFlight) {
+          gistSyncRuntime.pendingPushAfterInFlight = true;
+          return false;
+        }
+
+        if (gistSyncRuntime.pushTimer) {
+          clearTimeout(gistSyncRuntime.pushTimer);
+          gistSyncRuntime.pushTimer = null;
+        }
+
+        gistSyncRuntime.inFlight = true;
+        gistSyncRuntime.status = 'pushing';
+        gistSyncRuntime.lastError = '';
+        updateSyncStatusIndicator();
+
+        try {
+          const filename = gistSyncConfig.filename || DEFAULT_GIST_FILENAME;
+          const payload = buildSyncPayload(state);
+          const url = `https://api.github.com/gists/${encodeURIComponent(gistSyncConfig.gistId)}`;
+          const res = await fetch(url, {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${gistSyncConfig.githubToken}`,
+              Accept: 'application/vnd.github+json',
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              files: {
+                [filename]: {
+                  content: JSON.stringify(payload, null, 2)
+                }
+              }
+            })
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          gistSyncRuntime.status = 'synced';
+          gistSyncRuntime.lastSyncedAt = new Date().toISOString();
+          gistSyncRuntime.lastPullAttemptMs = Date.now();
+          updateSyncStatusIndicator();
+          if (manual) showToast('☁ GitHub Gistへデータを保存しました');
+          return true;
+        } catch (err) {
+          console.error('Gist push error:', err);
+          gistSyncRuntime.status = 'error';
+          gistSyncRuntime.lastError = err.message || '保存失敗';
+          updateSyncStatusIndicator();
+          if (manual) showToast(`⚠ Gist保存エラー: ${gistSyncRuntime.lastError}`);
+          return false;
+        } finally {
+          gistSyncRuntime.inFlight = false;
+          if (gistSyncRuntime.pendingPushAfterInFlight) {
+            gistSyncRuntime.pendingPushAfterInFlight = false;
+            scheduleGistPush();
+          }
+        }
+      }
+
+      function scheduleGistPush() {
+        if (!isGistConfigured() || !gistSyncConfig.autoSync) return;
+        if (gistSyncRuntime.pushTimer) clearTimeout(gistSyncRuntime.pushTimer);
+        gistSyncRuntime.pushTimer = setTimeout(() => {
+          gistSyncRuntime.pushTimer = null;
+          pushToGist({ manual: false });
+        }, GIST_PUSH_DEBOUNCE_MS);
       }
 
       /* =========================================================
@@ -10204,6 +10577,46 @@ ${question}`;
             </div>
 
             <div>
+              <div class="section-title" style="margin-bottom:7px">☁ クラウド同期（GitHub Gist）</div>
+              <div class="stack" style="gap:8px">
+                <div class="toggle-row">
+                  <div>
+                    <div style="font-weight:700;font-size:13px">自動同期 ON / OFF</div>
+                    <div style="font-size:11px;color:var(--text-muted)">画面起動・復帰時に自動取得、変更1.5秒後に自動保存</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" data-gist-auto-toggle ${gistSyncConfig.autoSync ? 'checked' : ''} />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <form class="stack" style="gap:7px" data-form="save-gist-settings">
+                  <div>
+                    <label class="field-label">Gist ID（この端末のLocalStorageにのみ保存）</label>
+                    <input class="input" name="gistId" value="${escapeHtml(gistSyncConfig.gistId)}" placeholder="例: a1b2c3d4e5f67890..." />
+                  </div>
+                  <div>
+                    <label class="field-label">GitHub Token（gist 権限）</label>
+                    <input class="input" type="password" name="githubToken" value="${escapeHtml(gistSyncConfig.githubToken)}" placeholder="ghp_... または github_pat_..." />
+                  </div>
+                  <div>
+                    <label class="field-label">ファイル名（デフォルト: ${DEFAULT_GIST_FILENAME}）</label>
+                    <input class="input" name="filename" value="${escapeHtml(gistSyncConfig.filename || DEFAULT_GIST_FILENAME)}" placeholder="${DEFAULT_GIST_FILENAME}" />
+                  </div>
+                  <div class="row-gap" style="flex-wrap:wrap">
+                    <button class="btn btn-secondary btn-sm" type="submit">💾 同期設定を保存</button>
+                    <button class="btn btn-primary btn-sm" type="button" data-action="gist-pull-now" ${gistSyncRuntime.inFlight ? 'disabled' : ''}>⬇ 今すぐ取得</button>
+                    <button class="btn btn-primary btn-sm" type="button" data-action="gist-push-now" ${gistSyncRuntime.inFlight ? 'disabled' : ''}>⬆ 今すぐ保存</button>
+                  </div>
+                </form>
+
+                ${gistSyncRuntime.lastError ? `<div class="ai-gen-status error" style="padding:7px 9px">⚠ 直近エラー: ${escapeHtml(gistSyncRuntime.lastError)}</div>` : ''}
+                ${gistSyncRuntime.lastSyncedAt ? `<div class="muted-note" style="color:#6ee7b7">✓ 最終同期: ${escapeHtml(formatDateTime(gistSyncRuntime.lastSyncedAt))}</div>` : ''}
+                <div class="muted-note">※ 背景画像（Base64）・Gemini APIキー・モデル名・GitHub Token・Gist IDは同期対象外とし、端末ローカルにのみ安全に保持します。</div>
+              </div>
+            </div>
+
+            <div>
               <div class="section-title" style="margin-bottom:7px">JSONバックアップ / 復元</div>
               <div class="row-gap" style="flex-wrap:wrap">
                 <button class="btn btn-primary btn-sm" data-action="export-json">⬇ JSONエクスポート</button>
@@ -11192,6 +11605,743 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
                 <div class="recheck-img-preview">
                   <img src="${recheckState.pendingThumbUrl}" alt="添付プレビュー" />
                   <div style="flex:1;min-width:0">
+                    <div style="font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📷 ${escapeHtml(recheckState.pendingImageName)}</div>
+                    <div class="muted-note" style="font-size:11px">送信時にGemini Visionで同時解析します</div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-clear-image" ${isBusy ? 'disabled' : ''}>外す</button>
+                </div>
+              ` : ''}
+
+              <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                <label class="btn btn-secondary btn-sm" style="cursor:pointer">
+                  📷 写真を添付 / 撮る
+                  <input type="file" id="recheckPhotoInput" accept="image/*" style="display:none" ${isBusy ? 'disabled' : ''} />
+                </label>
+                <button class="btn btn-primary btn-sm" type="submit" ${isBusy ? 'disabled' : ''}>
+                  ${isBusy ? '⏳ AI再検証中...' : '✨ これ原因だと思う？（再検証）'}
+                </button>
+              </div>
+            </form>
+
+            ${isBusy ? `<div class="ai-gen-status loading">🔍 目標の仮説・最新ログ${recheckState.pendingImageBase64 ? '・添付画像' : ''}をもとにAIが再検証しています...</div>` : ''}
+
+            <div class="row-between" style="margin-top:4px">
+              <div style="font-size:12px;font-weight:800;color:var(--text-sub)">📚 再検証履歴（${history.length}件）</div>
+              ${history.length ? `<button type="button" class="link-btn" style="font-size:11px;color:var(--text-muted)" data-action="recheck-clear-history">履歴クリア</button>` : ''}
+            </div>
+            <div id="recheckHistoryLog" class="ai-chat-log" style="max-height:290px">
+              ${msgsHtml}
+            </div>
+          `;
+        } else {
+          // Tab 2: Creation-time AI Step 2 Questions & Answers (with retroactive AI generation & manual add)
+          const qaList = gp && Array.isArray(gp.verificationQA) ? gp.verificationQA : [];
+          if (!gp) {
+            tabBodyHtml = `
+              <div class="empty-state">
+                目標ページが選択されていません。<br />
+                上のプルダウンから目標ページを選ぶと、作成時にAIが提案前に聞いた質問と当時の回答を確認・追加・編集できます。
+              </div>
+            `;
+          } else {
+            const genDraftQs = Array.isArray(recheckState.qaDraftQuestions) ? recheckState.qaDraftQuestions : [];
+            const genDraftAlts = Array.isArray(recheckState.qaDraftAltPerspectives) ? recheckState.qaDraftAltPerspectives : [];
+
+            const generatedDraftFormHtml = genDraftQs.length
+              ? `
+                <form class="stack" style="gap:8px;padding:10px;border-radius:11px;background:rgba(56,189,248,.07);border:1px solid rgba(56,189,248,.36)" data-form="recheck-save-generated-qa" data-page-id="${escapeHtml(gp.id)}">
+                  <div class="row-between" style="gap:6px">
+                    <div style="font-size:12.5px;font-weight:800;color:#bae6fd">✨ AIが作成した確認質問（回答して保存）</div>
+                    <button type="button" class="link-btn" style="font-size:11px;color:var(--text-muted)" data-action="recheck-cancel-gen-qa">キャンセル</button>
+                  </div>
+                  ${recheckState.qaDraftNote ? `<div class="muted-note">${escapeHtml(recheckState.qaDraftNote)}</div>` : ''}
+                  ${genDraftAlts.length ? `
+                    <div class="verify-alt-box" style="padding:8px 10px">
+                      <div class="goal-meta-label" style="color:#c7d2fe;margin:0">🔍 別の可能性を探る視点</div>
+                      <ul class="verify-alt-list">${genDraftAlts.map(pt => `<li>${escapeHtml(pt)}</li>`).join('')}</ul>
+                    </div>
+                  ` : ''}
+                  ${genDraftQs.map((qItem, idx) => `
+                    <div class="verify-q-card">
+                      <div style="font-size:12px;font-weight:800">Q${idx + 1}. ${escapeHtml(qItem.question)}</div>
+                      ${qItem.why ? `<div class="precond-q-reason" style="margin:2px 0 0">💡 ${escapeHtml(qItem.why)}</div>` : ''}
+                      <div class="verify-choice-row">
+                        ${(qItem.options || ['はい', 'いいえ', '分からない・部分的']).map(opt => `
+                          <label class="verify-choice-opt">
+                            <input type="radio" name="rvq_choice_${escapeHtml(qItem.id)}" value="${escapeHtml(opt)}" />
+                            <span>${escapeHtml(opt)}</span>
+                          </label>
+                        `).join('')}
+                      </div>
+                      <input class="input" style="padding:6px 9px;font-size:12px" name="rvq_note_${escapeHtml(qItem.id)}" placeholder="一言メモ（任意）" />
+                    </div>
+                  `).join('')}
+                  <button class="btn btn-primary btn-sm" type="submit">💾 回答を確認情報として保存する</button>
+                </form>
+              `
+              : '';
+
+            const manualFormHtml = recheckState.showManualQaForm
+              ? `
+                <form class="recheck-qa-card" style="border-color:rgba(129,140,248,.42);background:rgba(129,140,248,.07)" data-form="recheck-add-manual-qa" data-page-id="${escapeHtml(gp.id)}">
+                  <div class="row-between">
+                    <div style="font-size:12.5px;font-weight:800;color:#c7d2fe">📝 メモ・前提情報を手動追加</div>
+                    <button type="button" class="link-btn" style="font-size:11px;color:var(--text-muted)" data-action="recheck-toggle-manual-qa">閉じる</button>
+                  </div>
+                  <div>
+                    <label class="field-label" style="font-size:11px">質問・見出し *</label>
+                    <input class="input" style="padding:7px 9px;font-size:12.5px" name="question" placeholder="例：直近の姿勢で一番気になっている時間帯は？ / 食事の制約" required />
+                  </div>
+                  <div>
+                    <label class="field-label" style="font-size:11px">回答・内容 *</label>
+                    <textarea class="textarea" name="answer" rows="2" style="padding:7px 9px;font-size:12.5px" placeholder="例：夕方のデスクワーク時に猫背になりやすい / 平日は外食が多い" required></textarea>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end">
+                    <button class="btn btn-primary btn-sm" type="submit">💾 確認情報を追加保存</button>
+                  </div>
+                </form>
+              `
+              : '';
+
+            const addActionsBarHtml = `
+              <div class="stack" style="gap:6px">
+                <button type="button" class="btn btn-primary btn-sm" data-action="recheck-gen-qa" data-page-id="${escapeHtml(gp.id)}" ${recheckState.qaGenerating ? 'disabled' : ''}>
+                  ${recheckState.qaGenerating ? '⏳ AIが確認質問を作成中...' : '✨ AIに確認質問を今から作ってもらう'}
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-toggle-manual-qa">
+                  ${recheckState.showManualQaForm ? '▲ 手動追加フォームを閉じる' : '📝 自分でメモ・前提情報を追加する'}
+                </button>
+              </div>
+              ${recheckState.qaGenerating ? `<div class="ai-gen-status loading">🔍 「${escapeHtml(gp.title)}」のゴール・仮説・最新ログから確認すべき質問を設計しています...</div>` : ''}
+              ${recheckState.qaDraftError ? `
+                <div class="ai-gen-status error">
+                  <strong>確認質問のAI生成に失敗しました</strong>（${escapeHtml(recheckState.qaDraftError)}）
+                  <div class="row-gap" style="margin-top:6px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-gen-qa" data-page-id="${escapeHtml(gp.id)}">🔄 再試行</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-gen-qa-local" data-page-id="${escapeHtml(gp.id)}">⚡ ローカル質問で作成</button>
+                  </div>
+                </div>
+              ` : ''}
+            `;
+
+            const qaCardsHtml = qaList.length
+              ? qaList.map((qa, idx) => {
+                  const curAnswer = qa.answer || [qa.choice, qa.note ? `補足: ${qa.note}` : ''].filter(Boolean).join(' / ');
+                  return `
+                    <form class="recheck-qa-card" data-form="recheck-update-qa" data-page-id="${escapeHtml(gp.id)}" data-qa-index="${idx}">
+                      <div class="row-between" style="gap:6px;align-items:flex-start">
+                        <div style="font-size:12.5px;font-weight:800;color:#bae6fd;flex:1">Q${idx + 1}. ${escapeHtml(qa.question)}</div>
+                        <button type="button" class="icon-btn" style="width:24px;height:24px;font-size:11px;flex-shrink:0" data-action="recheck-delete-qa" data-page-id="${escapeHtml(gp.id)}" data-qa-index="${idx}" title="この確認情報を削除">✕</button>
+                      </div>
+                      <div class="muted-note" style="font-size:10.5px">
+                        記録日時: ${escapeHtml(formatDateTime(qa.createdAt || gp.createdAt))}${qa.updatedAt ? ` ・ 最終更新: ${escapeHtml(formatDateTime(qa.updatedAt))}` : ''}
+                      </div>
+                      <div>
+                        <label class="field-label" style="font-size:11px;margin-bottom:3px">当時〜現在の回答（編集・更新保存可）</label>
+                        <textarea class="textarea" name="answer" rows="2" style="font-size:12.5px;padding:7px 9px">${escapeHtml(curAnswer)}</textarea>
+                      </div>
+                      <div class="row-between" style="gap:6px;flex-wrap:wrap">
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-carry-qa" data-page-id="${escapeHtml(gp.id)}" data-qa-index="${idx}">
+                          🔍 ①に引き継いで再検証
+                        </button>
+                        <button type="submit" class="btn btn-primary btn-sm">💾 回答を更新保存</button>
+                      </div>
+                    </form>
+                  `;
+                }).join('')
+              : `
+                <div class="empty-state" style="padding:12px">
+                  <strong>作成時の確認情報はありません</strong><br />
+                  （過去ページやStep 2スキップ済みページです。上の2つのボタンから今から確認質問や前提メモを追加できます）
+                </div>
+              `;
+
+            tabBodyHtml = `
+              <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                <div class="muted-note" style="flex:1">
+                  <strong>${escapeHtml(gp.title)}</strong> の確認情報です。保存した内容は①の再検証・ページ通常相談・週間振り返りの前提コンテキストとして自動参照されます。
+                </div>
+                ${qaList.length ? `
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="recheck-carry-all-qa" data-page-id="${escapeHtml(gp.id)}">
+                    🔍 まとめて①で再検証
+                  </button>
+                ` : ''}
+              </div>
+              ${addActionsBarHtml}
+              ${generatedDraftFormHtml}
+              ${manualFormHtml}
+              <div class="stack" style="gap:9px">
+                ${qaCardsHtml}
+              </div>
+            `;
+          }
+        }
+
+        recheckDrawer.innerHTML = `
+          <div class="recheck-head">
+            <div>
+              <div style="font-size:14.5px;font-weight:900;display:flex;align-items:center;gap:6px">
+                <span>🔍 現状確認・再検証パネル</span>
+                <span class="badge-pill" style="font-size:10px">${hasApiKey ? 'Gemini対応' : 'ローカル'}</span>
+              </div>
+              <div class="muted-note" style="font-size:11px">どのページからでも仮説チェック＆作成時情報の見直し</div>
+            </div>
+            <button type="button" class="icon-btn" style="width:30px;height:30px" data-action="close-recheck-panel" aria-label="閉じる">✕</button>
+          </div>
+
+          <div class="recheck-body">
+            <div>
+              <label class="field-label" style="margin-bottom:4px">🎯 対象の目標ページ</label>
+              <select id="recheckTargetSelect" class="select-input">
+                ${targetOptionsHtml}
+              </select>
+            </div>
+
+            <div class="tabs" style="margin-bottom:0">
+              <button type="button" class="tab-btn ${tab === 'recheck' ? 'active' : ''}" data-action="recheck-switch-tab" data-tab="recheck">
+                ① これ原因だと思う？
+              </button>
+              <button type="button" class="tab-btn ${tab === 'creation_qa' ? 'active' : ''}" data-action="recheck-switch-tab" data-tab="creation_qa">
+                ② 作成時に聞いた情報
+              </button>
+            </div>
+
+            ${tabBodyHtml}
+          </div>
+        `;
+
+        const histEl = document.getElementById('recheckHistoryLog');
+        if (histEl) histEl.scrollTop = histEl.scrollHeight;
+      }
+
+      /* =========================================================
+         Global Event Listeners (Delegation)
+      ========================================================= */
+      document.getElementById('pageSelect').addEventListener('change', e => {
+        navigateTo(e.target.value);
+      });
+
+      document.getElementById('openSettingsBtn').addEventListener('click', openSettingsModal);
+      document.getElementById('openQuickBtn').addEventListener('click', () => openQuickInputModal('journal'));
+      openRecheckBtn.addEventListener('click', toggleRecheckPanel);
+
+      recheckBackdrop.addEventListener('click', e => {
+        if (e.target === recheckBackdrop) closeRecheckPanel();
+      });
+
+      document.addEventListener('paste', e => {
+        if (!recheckState.open || recheckState.tab !== 'recheck') return;
+        const items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].type && items[i].type.startsWith('image/')) {
+            const file = items[i].getAsFile();
+            if (file) {
+              e.preventDefault();
+              handleRecheckImageFile(file);
+              return;
+            }
+          }
+        }
+      });
+
+      modalBackdrop.addEventListener('click', e => {
+        if (e.target === modalBackdrop) closeModal();
+      });
+
+      document.addEventListener('click', e => {
+        const navTarget = e.target.closest('[data-nav]');
+        if (navTarget) {
+          navigateTo(navTarget.dataset.nav);
+          return;
+        }
+
+        const toastTarget = e.target.closest('[data-toast]');
+        if (toastTarget) {
+          showToast(toastTarget.dataset.toast);
+          return;
+        }
+
+        const quickTab = e.target.closest('[data-quick-tab]');
+        if (quickTab) {
+          openQuickInputModal(quickTab.dataset.quickTab);
+          return;
+        }
+
+        const actionEl = e.target.closest('[data-action]');
+        if (!actionEl) return;
+
+        const action = actionEl.dataset.action;
+        const today = getTodayStr();
+
+        switch (action) {
+          case 'close-modal':
+            closeModal();
+            break;
+
+          case 'close-recheck-panel':
+            closeRecheckPanel();
+            break;
+
+          case 'recheck-switch-tab': {
+            const nextTab = actionEl.dataset.tab || 'recheck';
+            const draftEl = document.getElementById('recheckQuestionInput');
+            if (draftEl) recheckState.draftText = draftEl.value;
+            recheckState.tab = nextTab;
+            renderRecheckDrawer();
+            break;
+          }
+
+          case 'recheck-clear-image':
+            recheckState.pendingImageBase64 = '';
+            recheckState.pendingThumbUrl = '';
+            recheckState.pendingImageName = '';
+            renderRecheckDrawer();
+            break;
+
+          case 'recheck-clear-history': {
+            const key = recheckState.targetKey || '__general__';
+            if (state.recheckHistory) state.recheckHistory[key] = [];
+            saveState();
+            renderRecheckDrawer();
+            showToast('再検証履歴をクリアしました');
+            break;
+          }
+
+          case 'recheck-carry-qa': {
+            const gp = (state.goalPages || []).find(p => p.id === actionEl.dataset.pageId);
+            const idx = Number(actionEl.dataset.qaIndex);
+            const qa = gp && Array.isArray(gp.verificationQA) ? gp.verificationQA[idx] : null;
+            if (qa) {
+              const ans = qa.answer || [qa.choice, qa.note].filter(Boolean).join(' / ') || '未回答';
+              recheckState.draftText = `作成時の確認「${qa.question}」に対して現在「${ans}」という状況です。今の状態でも当初の仮説が原因だと思いますか？別の要因も教えてください。`;
+              recheckState.tab = 'recheck';
+              renderRecheckDrawer();
+              showToast('①の入力欄に引き継ぎました');
+            }
+            break;
+          }
+
+          case 'recheck-carry-all-qa': {
+            const gp = (state.goalPages || []).find(p => p.id === actionEl.dataset.pageId);
+            const list = gp && Array.isArray(gp.verificationQA) ? gp.verificationQA : [];
+            if (list.length) {
+              const summaryLines = list.map((qa, i) => `Q${i + 1}.${qa.question} → ${qa.answer || [qa.choice, qa.note].filter(Boolean).join(' / ') || '未回答'}`).join('\n');
+              recheckState.draftText = `作成時の確認情報を最新状況で見直しました:\n${summaryLines}\n\nこの状況を踏まえて、今も当初の仮説が原因と考えられるか再検証してください。`;
+              recheckState.tab = 'recheck';
+              renderRecheckDrawer();
+              showToast('全項目を①の入力欄に引き継ぎました');
+            }
+            break;
+          }
+
+          case 'recheck-gen-qa': {
+            const pid = actionEl.dataset.pageId;
+            if (pid) generateVerificationQuestionsForExistingGoal(pid);
+            break;
+          }
+
+          case 'recheck-gen-qa-local': {
+            const pid = actionEl.dataset.pageId;
+            if (pid) generateVerificationQuestionsForExistingGoal(pid, { forceLocal: true });
+            break;
+          }
+
+          case 'recheck-cancel-gen-qa':
+            recheckState.qaDraftQuestions = [];
+            recheckState.qaDraftAltPerspectives = [];
+            recheckState.qaDraftNote = '';
+            recheckState.qaDraftError = '';
+            renderRecheckDrawer();
+            break;
+
+          case 'recheck-toggle-manual-qa':
+            recheckState.showManualQaForm = !recheckState.showManualQaForm;
+            renderRecheckDrawer();
+            break;
+
+          case 'recheck-delete-qa': {
+            const gp = (state.goalPages || []).find(p => p.id === actionEl.dataset.pageId);
+            const idx = Number(actionEl.dataset.qaIndex);
+            if (gp && Array.isArray(gp.verificationQA) && gp.verificationQA[idx]) {
+              if (confirm('この確認情報を削除しますか？')) {
+                gp.verificationQA.splice(idx, 1);
+                saveState();
+                renderRecheckDrawer();
+                if (state.currentPage === `goal:${gp.id}`) renderApp();
+                showToast('確認情報を削除しました');
+              }
+            }
+            break;
+          }
+
+          case 'open-settings-from-modal':
+            openSettingsModal();
+            break;
+
+          case 'open-page-bg-modal': {
+            const pid = actionEl.dataset.pageId || state.currentPage || 'summary';
+            openPageBackgroundModal(pid);
+            break;
+          }
+
+          case 'clear-global-bg': {
+            const bg = ensureBackgroundsState();
+            bg.defaultImage = '';
+            saveState({ skipCloudSync: true });
+            applyPageBackground(state.currentPage);
+            openSettingsModal();
+            showToast('全体デフォルト背景をクリアしました');
+            break;
+          }
+
+          case 'remove-saved-page-bg': {
+            const pid = actionEl.dataset.pageId;
+            const bg = ensureBackgroundsState();
+            if (pid && bg.pages[pid]) {
+              delete bg.pages[pid];
+              saveState({ skipCloudSync: true });
+              applyPageBackground(state.currentPage);
+              openSettingsModal();
+              showToast('ページ別背景設定を解除しました');
+            }
+            break;
+          }
+
+          case 'clear-page-bg-override': {
+            const pid = actionEl.dataset.pageId || state.currentPage || 'summary';
+            const bg = ensureBackgroundsState();
+            delete bg.pages[pid];
+            saveState({ skipCloudSync: true });
+            applyPageBackground(state.currentPage);
+            openPageBackgroundModal(pid);
+            showToast('全体デフォルト背景に戻しました');
+            break;
+          }
+
+          case 'set-page-bg-none': {
+            const pid = actionEl.dataset.pageId || state.currentPage || 'summary';
+            const bg = ensureBackgroundsState();
+            bg.pages[pid] = { mode: 'none', image: '', opacity: null, blur: null };
+            saveState({ skipCloudSync: true });
+            applyPageBackground(state.currentPage);
+            openPageBackgroundModal(pid);
+            showToast('このページを背景なし（単色）に設定しました');
+            break;
+          }
+
+          case 'reset-page-bg-sliders': {
+            const pid = actionEl.dataset.pageId || state.currentPage || 'summary';
+            const bg = ensureBackgroundsState();
+            if (bg.pages[pid]) {
+              bg.pages[pid].opacity = null;
+              bg.pages[pid].blur = null;
+              if (!bg.pages[pid].mode) delete bg.pages[pid];
+              saveState({ skipCloudSync: true });
+              applyPageBackground(state.currentPage);
+              openPageBackgroundModal(pid);
+              showToast('明るさ・ぼかしを全体設定に戻しました');
+            }
+            break;
+          }
+
+          case 'gist-pull-now': {
+            pullFromGist({ manual: true }).then(() => {
+              if (modalBackdrop.classList.contains('open')) openSettingsModal();
+            });
+            break;
+          }
+
+          case 'gist-push-now': {
+            pushToGist({ manual: true }).then(() => {
+              if (modalBackdrop.classList.contains('open')) openSettingsModal();
+            });
+            break;
+          }
+
+          case 'open-journal-from-modal':
+            closeModal();
+            navigateTo('journal');
+            break;
+
+          case 'toggle-ai-chat': {
+            const pid = actionEl.dataset.pageId;
+            if (!pid) break;
+            if (!state.aiChatCollapsed) state.aiChatCollapsed = {};
+            state.aiChatCollapsed[pid] = !state.aiChatCollapsed[pid];
+            saveState();
+            renderApp();
+            break;
+          }
+
+          case 'clear-ai-chat': {
+            const pid = actionEl.dataset.pageId;
+            if (pid && state.aiChats) {
+              state.aiChats[pid] = [];
+              saveState();
+              renderApp();
+              showToast('このページのAI相談履歴をクリアしました');
+            }
+            break;
+          }
+
+          case 'ask-ai-chip': {
+            const pid = actionEl.dataset.pageId;
+            const q = actionEl.dataset.question;
+            if (pid && q) sendPageAiMessage(pid, q);
+            break;
+          }
+
+          case 'open-create-goal-page':
+            openCreateGoalPageModal();
+            break;
+
+          case 'run-weekly-review':
+            runWeeklyAiReview();
+            break;
+
+          case 'select-weekly-review': {
+            const rid = actionEl.dataset.reviewId;
+            if (rid) {
+              selectedWeeklyReviewId = rid;
+              renderApp();
+            }
+            break;
+          }
+
+          case 'delete-weekly-review': {
+            const rid = actionEl.dataset.reviewId;
+            if (rid && confirm('この週間振り返り履歴を削除しますか？')) {
+              state.weeklyReviews = (state.weeklyReviews || []).filter(r => r.id !== rid);
+              if (selectedWeeklyReviewId === rid) selectedWeeklyReviewId = null;
+              saveState();
+              renderApp();
+              showToast('週間振り返り履歴を削除しました');
+            }
+            break;
+          }
+
+          case 'add-weekly-action-todo': {
+            const title = String(actionEl.dataset.title || '').trim();
+            if (title) {
+              state.todos.push({
+                id: uid('t'),
+                title,
+                dueDate: addDaysStr(7),
+                done: false,
+                category: '週間優先'
+              });
+              saveState();
+              renderApp();
+              showToast(`🎯 来週のToDoに追加しました：「${title.slice(0, 20)}」`);
+            }
+            break;
+          }
+
+          case 'escalate-goal-qa': {
+            const pid = actionEl.dataset.pageId;
+            const q = actionEl.dataset.question;
+            if (pid && q) sendPageAiMessage(pid, q, { forceAi: true });
+            break;
+          }
+
+          case 'delete-journal-log':
+            state.journalLogs = (state.journalLogs || []).filter(j => j.id !== actionEl.dataset.id);
+            saveState();
+            renderApp();
+            showToast('ログを削除しました');
+            break;
+
+          case 'run-journal-analysis':
+            runJournalAiAnalysis();
+            break;
+
+          case 'promote-journal-todo': {
+            const actId = actionEl.dataset.actionId;
+            const list = (state.journalAnalysis && state.journalAnalysis.actionableTodos) || [];
+            const item = list.find(x => x.id === actId);
+            if (item && !item.addedToTodo) {
+              state.todos.push({
+                id: uid('t'),
+                title: item.text,
+                dueDate: today,
+                done: false,
+                category: 'メンタル'
+              });
+              item.addedToTodo = true;
+              saveState();
+              renderApp();
+              showToast(`✅ 単発ToDoへ切り出しました：「${item.text}」`);
+            }
+            break;
+          }
+
+          case 'toggle-config-panel': {
+            const domain = actionEl.dataset.domain;
+            if (!domain) break;
+            if (!state.panelClosed) state.panelClosed = {};
+            state.panelClosed[domain] = !state.panelClosed[domain];
+            saveState();
+            renderApp();
+            break;
+          }
+
+          case 'save-and-close-panel': {
+            const domain = actionEl.dataset.domain;
+            if (!domain) break;
+            if (!state.panelClosed) state.panelClosed = {};
+            state.panelClosed[domain] = true;
+            saveState();
+            renderApp();
+            showToast('入力内容を保存してパネルを閉じました（右上の✏でいつでも再編集できます）');
+            break;
+          }
+
+          case 'clear-work-nodes':
+            if (confirm('仕事のスキルツリー進捗をすべて未達成にリセットしますか？')) {
+              state.workBranches.forEach(br => br.nodes.forEach(n => { n.done = false; }));
+              saveState();
+              renderApp();
+              showToast('スキルツリーをリセットしました');
+            }
+            break;
+
+          case 'apply-goal-kcal': {
+            const g = state.bodyGoals || {};
+            g.caloriesTarget = calcCaloriesFromPFC(g.proteinTarget, g.fatLimit, g.carbTarget);
+            saveState();
+            renderApp();
+            showToast(`総カロリー目標を ${g.caloriesTarget} kcal に設定しました`);
+            break;
+          }
+
+          case 'set-strength-tier': {
+            const tid = actionEl.dataset.tierId;
+            if (tid) {
+              state.body.tierId = tid;
+              saveState();
+              renderApp();
+              showToast(`筋トレ評価基準を「${getStrengthTier(tid).label}」に切り替えました`);
+            }
+            break;
+          }
+
+          case 'promote-strength-tier': {
+            const nt = getNextStrengthTier(state.body.tierId);
+            if (nt) {
+              state.body.tierId = nt.id;
+              saveState();
+              renderApp();
+              showToast(`🎉 評価基準を「Lv.${nt.level} ${nt.label}」へ昇格しました！`);
+            }
+            break;
+          }
+
+          case 'select-muscle-part': {
+            const part = actionEl.dataset.part;
+            if (part) {
+              state.selectedMusclePart = part;
+              saveState();
+              renderApp();
+            }
+            break;
+          }
+
+          case 'delete-part-ex': {
+            const exId = actionEl.dataset.id;
+            state.body.partExercises = (state.body.partExercises || []).filter(x => x.id !== exId);
+            saveState();
+            renderApp();
+            showToast('種目を削除しました');
+            break;
+          }
+
+          case 'snapshot-body-log': {
+            if (!Array.isArray(state.body.logs)) state.body.logs = [];
+            state.body.logs.push({
+              date: today,
+              bodyWeight: state.body.bodyWeight,
+              bodyFat: state.body.bodyFat,
+              benchPress: state.body.benchPress,
+              squat: state.body.squat,
+              deadlift: state.body.deadlift,
+              pullUps: state.body.pullUps
+            });
+            saveState();
+            renderApp();
+            showToast('📅 現在の筋トレMAXを履歴に記録しました');
+            break;
+          }
+
+          case 'snapshot-running-log': {
+            if (!Array.isArray(state.running.logs)) state.running.logs = [];
+            state.running.logs.push({
+              date: today,
+              time5kMin: state.running.time5kMin,
+              time10kMin: state.running.time10kMin,
+              timeHalfMin: state.running.timeHalfMin,
+              timeFullMin: state.running.timeFullMin,
+              monthlyKm: state.running.monthlyKm
+            });
+            saveState();
+            renderApp();
+            showToast('📅 現在のランニング記録を履歴に保存しました');
+            break;
+          }
+
+          case 'select-log-date': {
+            const d = actionEl.dataset.date;
+            if (d) {
+              state.selectedLogDate = d;
+              saveState();
+              renderApp();
+            }
+            break;
+          }
+
+          case 'set-daily-load': {
+            const lv = clamp(Number(actionEl.dataset.load) || 0, 0, 3);
+            const selDate = state.selectedLogDate || today;
+            const dLog = ensureDailyLog(selDate);
+            dLog.trainingLoad = lv;
+            saveState();
+            renderApp();
+            break;
+          }
+
+          case 'add-meal': {
+            const selDate = state.selectedLogDate || today;
+            const dLog = ensureDailyLog(selDate);
+            dLog.meals.push({
+              id: uid('m'),
+              name: '',
+              p: 0,
+              f: 0,
+              c: 0,
+              calories: 0,
+              aiNote: '',
+              thumbDataUrl: '',
+              createdAt: new Date().toISOString()
+            });
+            recalcDailyLogFromMeals(dLog);
+            saveState();
+            renderApp();
+            break;
+          }
+
+          case 'delete-meal': {
+            const selDate = state.selectedLogDate || today;
+            const dLog = ensureDailyLog(selDate);
+            dLog.meals = (dLog.meals || []).filter(m => m.id !== actionEl.dataset.mealId);
+            recalcDailyLogFromMeals(dLog);
+            saveState();
+            renderApp();
+            showToast('食事を削除して1日合計を再計算しました');
+            break;
+          }
+
+          case 'delete-daily-log': {
+            const targetDate = actionEl.dataset.date;
             state.dailyLogs = (state.dailyLogs || []).filter(l => l.date !== targetDate);
             syncLatestBodyFromLogs();
             saveState();
@@ -11549,7 +12699,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           bg.opacity = clamp(Number(t.value) || 30, 10, 60);
           const lbl = document.getElementById('globalBgOpacityVal');
           if (lbl) lbl.textContent = `${bg.opacity}%`;
-          saveState();
+          saveState({ skipCloudSync: true });
           applyPageBackground(state.currentPage);
           return;
         }
@@ -11559,7 +12709,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           bg.blur = clamp(Number(t.value) || 0, 0, 20);
           const lbl = document.getElementById('globalBgBlurVal');
           if (lbl) lbl.textContent = `${bg.blur}px`;
-          saveState();
+          saveState({ skipCloudSync: true });
           applyPageBackground(state.currentPage);
           return;
         }
@@ -11572,7 +12722,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           else bg.pages[pid].opacity = val;
           const lbl = document.getElementById('pageBgOpacityVal');
           if (lbl) lbl.textContent = `${val}%`;
-          saveState();
+          saveState({ skipCloudSync: true });
           applyPageBackground(state.currentPage);
           return;
         }
@@ -11585,7 +12735,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           else bg.pages[pid].blur = val;
           const lbl = document.getElementById('pageBgBlurVal');
           if (lbl) lbl.textContent = `${val}px`;
-          saveState();
+          saveState({ skipCloudSync: true });
           applyPageBackground(state.currentPage);
           return;
         }
@@ -11733,6 +12883,15 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
           return;
         }
 
+        if (e.target.matches('[data-gist-auto-toggle]')) {
+          gistSyncConfig.autoSync = e.target.checked;
+          saveGistSyncConfig();
+          showToast(gistSyncConfig.autoSync
+            ? '☁ GitHub Gist自動同期をONにしました'
+            : 'GitHub Gist自動同期をOFFにしました（手動同期は引き続き利用可能）');
+          return;
+        }
+
         if (e.target.id === 'globalBgFileInput') {
           const file = e.target.files[0];
           if (file) {
@@ -11740,7 +12899,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
               const bg = ensureBackgroundsState();
               const prevImg = bg.defaultImage;
               bg.defaultImage = dataUrl;
-              if (!saveState()) {
+              if (!saveState({ skipCloudSync: true })) {
                 bg.defaultImage = prevImg;
                 return;
               }
@@ -11768,7 +12927,7 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
                 opacity: prevCfg && typeof prevCfg.opacity === 'number' ? prevCfg.opacity : null,
                 blur: prevCfg && typeof prevCfg.blur === 'number' ? prevCfg.blur : null
               };
-              if (!saveState()) {
+              if (!saveState({ skipCloudSync: true })) {
                 if (prevCfg) bg.pages[pid] = prevCfg;
                 else delete bg.pages[pid];
                 return;
@@ -11893,9 +13052,20 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
             const modelInput = String(fd.get('geminiModel') || '').trim().replace(/^models\//i, '');
             state.settings.geminiModel = modelInput || DEFAULT_GEMINI_MODEL;
             state.settings.githubRepo = String(fd.get('githubRepo') || '').trim();
-            saveState();
+            saveState({ skipCloudSync: true });
             renderApp();
             showToast(`外部連携設定を保存しました（モデル: ${state.settings.geminiModel}）`);
+            break;
+          }
+
+          case 'save-gist-settings': {
+            gistSyncConfig.gistId = String(fd.get('gistId') || '').trim();
+            gistSyncConfig.githubToken = String(fd.get('githubToken') || '').trim();
+            gistSyncConfig.filename = String(fd.get('filename') || '').trim() || DEFAULT_GIST_FILENAME;
+            gistSyncRuntime.lastError = '';
+            saveGistSyncConfig();
+            openSettingsModal();
+            showToast('☁ GitHub Gist同期設定をこの端末のLocalStorageに保存しました');
             break;
           }
 
@@ -12412,9 +13582,28 @@ ${imgBase64 ? '※ 添付画像をよく観察し、画像から読み取れる�
       });
 
       /* =========================================================
-         Initial Boot
+         Initial Boot & Cloud Auto-Pull Hooks
       ========================================================= */
       renderApp();
+      updateSyncStatusIndicator();
+
+      function triggerInitialGistPull() {
+        if (isGistConfigured() && gistSyncConfig.autoSync) {
+          pullFromGist({ manual: false });
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', triggerInitialGistPull);
+      } else {
+        triggerInitialGistPull();
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && isGistConfigured() && gistSyncConfig.autoSync) {
+          pullFromGist({ manual: false });
+        }
+      });
     })();
   </script>
 </body>
